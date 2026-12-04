@@ -14,7 +14,10 @@ from app.api.deps import (
 from app.models.user import User
 from app.models.transaction import Transaction, ScheduleCCategory
 from app.models.tax import TaxEstimate, TaxPayment, TaxDeduction, QuarterlyTax, Quarter, PaymentStatus
+from decimal import Decimal
+
 from app.services.ai.engine import AIEngine
+from app.services.tax.calculator import SUPPORTED_STATUSES, TaxCalculator, next_business_day
 from app.services.ai.context import FinancialContext
 
 router = APIRouter()
@@ -148,56 +151,27 @@ async def calculate_tax_estimate(
     filing_status = request.filing_status or context.filing_status
     state = request.state or context.state
     
-    se_income = gross_income * 0.9235
-    se_tax = min(se_income, 168600) * 0.153
-    if se_income > 200000:
-        se_tax += (se_income - 200000) * 0.009
-    
-    se_deduction = se_tax * 0.5
-    
-    standard_deductions = {
-        "single": 14600,
-        "married_filing_jointly": 29200,
-        "married_filing_separately": 14600,
-        "head_of_household": 21900,
-    }
-    std_deduction = standard_deductions.get(filing_status, 14600)
-    
-    qbi_deduction = min(gross_income * 0.20, 30000)
-    
-    taxable_income = max(0, gross_income - deductions - se_deduction - std_deduction - qbi_deduction)
-    
-    brackets = [
-        (11600, 0.10), (47150, 0.12), (100525, 0.22),
-        (191950, 0.24), (243725, 0.32), (609350, 0.35), (float('inf'), 0.37)
-    ]
-    
-    federal_tax = 0
-    remaining = taxable_income
-    prev_limit = 0
-    marginal_rate = 0.10
-    
-    for limit, rate in brackets:
-        if remaining <= 0:
-            break
-        bracket_income = min(remaining, limit - prev_limit)
-        federal_tax += bracket_income * rate
-        remaining -= bracket_income
-        marginal_rate = rate
-        prev_limit = limit
-    
-    state_rates = {
-        "IL": 0.0495, "CA": 0.133, "NY": 0.109, "TX": 0.0, "FL": 0.0,
-        "WA": 0.0, "NV": 0.0, "PA": 0.0307, "OH": 0.04, "GA": 0.055,
-    }
-    state_rate = state_rates.get(state, 0.05)
-    state_tax = gross_income * state_rate
-    
-    total_tax = federal_tax + state_tax + se_tax
-    effective_rate = (total_tax / gross_income * 100) if gross_income > 0 else 0
-    
-    quarterly_estimate = total_tax / 4
-    
+    if filing_status not in SUPPORTED_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"filing_status must be one of {list(SUPPORTED_STATUSES)}",
+        )
+    calc = TaxCalculator(filing_status, state=state, tax_year=int(tax_year))
+    result = calc.calculate_full_tax_liability(Decimal(str(gross_income)), Decimal(str(deductions)))
+
+    se_tax = result["self_employment"]["tax"]
+    se_deduction = result["self_employment"]["deduction"]
+    std_deduction = result["summary"]["deduction"]
+    qbi_deduction = result["summary"]["qbi_deduction"]
+    taxable_income = result["summary"]["taxable_income"]
+    federal_tax = result["federal"]["tax"]
+    marginal_rate = result["federal"]["marginal_rate"]
+    state_tax = result["state"]["tax"] or 0.0
+    state_rate = result["state"]["rate"] or 0.0
+    total_tax = result["total"]["tax_liability"]
+    effective_rate = result["total"]["effective_rate"] * 100
+    quarterly_estimate = result["total"]["quarterly_payment"]
+
     estimate = TaxEstimate(
         user_id=current_user.id,
         tax_year=tax_year,
@@ -227,7 +201,7 @@ async def calculate_tax_estimate(
     db.commit()
     db.refresh(estimate)
     
-    return estimate.to_dict()
+    return {**estimate.to_dict(), "breakdown": result}
 
 
 @router.get("/quarterly", response_model=dict)
@@ -248,10 +222,9 @@ async def get_quarterly_taxes(
     
     if not quarters:
         quarter_info = [
-            (Quarter.Q1, date(int(tax_year), 1, 1), date(int(tax_year), 3, 31), date(int(tax_year), 4, 15)),
-            (Quarter.Q2, date(int(tax_year), 4, 1), date(int(tax_year), 5, 31), date(int(tax_year), 6, 17)),
-            (Quarter.Q3, date(int(tax_year), 6, 1), date(int(tax_year), 8, 31), date(int(tax_year), 9, 16)),
-            (Quarter.Q4, date(int(tax_year), 9, 1), date(int(tax_year), 12, 31), date(int(tax_year) + 1, 1, 15)),
+            (q, d.period_start, d.period_end, d.federal_due)
+            for q, d in zip((Quarter.Q1, Quarter.Q2, Quarter.Q3, Quarter.Q4),
+                            TaxCalculator().get_quarterly_deadlines(int(tax_year)))
         ]
         
         for q, start, end, due in quarter_info:
@@ -510,14 +483,14 @@ async def get_tax_deadlines(
     today = date.today()
     year = today.year
     
+    quarterly = TaxCalculator().get_quarterly_deadlines(year)
     deadlines = [
-        {"name": "Q1 Estimated Tax", "date": date(year, 4, 15), "type": "quarterly"},
-        {"name": "Q2 Estimated Tax", "date": date(year, 6, 17), "type": "quarterly"},
-        {"name": "Q3 Estimated Tax", "date": date(year, 9, 16), "type": "quarterly"},
-        {"name": "Q4 Estimated Tax", "date": date(year + 1, 1, 15), "type": "quarterly"},
-        {"name": "Tax Return Due (or extension)", "date": date(year, 4, 15), "type": "annual"},
-        {"name": "Extended Return Due", "date": date(year, 10, 15), "type": "annual"},
-        {"name": "1099-NEC Filing", "date": date(year, 1, 31), "type": "annual"},
+        {"name": f"Q{d.quarter} Estimated Tax", "date": d.federal_due, "type": "quarterly"}
+        for d in quarterly
+    ] + [
+        {"name": "Tax Return Due (or extension)", "date": next_business_day(date(year, 4, 15)), "type": "annual"},
+        {"name": "Extended Return Due", "date": next_business_day(date(year, 10, 15)), "type": "annual"},
+        {"name": "1099-NEC Filing", "date": next_business_day(date(year, 1, 31)), "type": "annual"},
     ]
     
     upcoming = []
