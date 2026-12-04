@@ -16,9 +16,11 @@ from app.core.security import get_password_hash
 from app.db.base import Base
 from app.db.session import SessionLocal, engine
 from app.models.account import Account, AccountType
+from app.models.tax import PaymentStatus, Quarter, TaxPayment
 from app.models.transaction import ScheduleCCategory, Transaction, TransactionType
 from app.models.user import SubscriptionTier, User, UserStatus
 from app.services.ml.forecaster import add_months
+from app.services.tax.calculator import TaxCalculator
 
 DEMO_EMAIL = "demo@nexora.dev"
 DEMO_PASSWORD = "Demo-pass-2026!"
@@ -97,6 +99,25 @@ def generate(user_id, account_id, today: date | None = None, seed: int = 7) -> l
     return rows
 
 
+def tax_payments(user_id, txns: list[Transaction]) -> list[TaxPayment]:
+    """Records each seeded IRS payment against the quarter it pays (January pays last year's Q4)."""
+    quarter_of = {1: Quarter.Q4, 4: Quarter.Q1, 6: Quarter.Q2, 9: Quarter.Q3}
+    out = []
+    for t in txns:
+        if t.name != "IRS USATAXPYMT":
+            continue
+        d = t.transaction_date
+        year = d.year - 1 if d.month == 1 else d.year
+        q = quarter_of[d.month]
+        due = TaxCalculator(tax_year=year).get_quarterly_deadlines()[int(q.value[1]) - 1].federal_due
+        out.append(TaxPayment(
+            user_id=user_id, tax_year=str(year), quarter=q, amount_due=t.amount, amount_paid=t.amount,
+            amount_remaining=0.0, due_date=due, paid_date=d, status=PaymentStatus.PAID,
+            payment_method="IRS Direct Pay", federal_amount=t.amount,
+        ))
+    return out
+
+
 def seed(db) -> User:
     user = db.query(User).filter(User.email == DEMO_EMAIL).one_or_none()
     if user is None:
@@ -110,6 +131,7 @@ def seed(db) -> User:
     user.subscription_tier = SubscriptionTier.PROFESSIONAL
     db.flush()
 
+    db.query(TaxPayment).filter(TaxPayment.user_id == user.id).delete()
     db.query(Transaction).filter(Transaction.user_id == user.id).delete()
     db.query(Account).filter(Account.user_id == user.id).delete()
     account = Account(user_id=user.id, account_name="Business Checking", account_type=AccountType.DEPOSITORY,
@@ -119,6 +141,7 @@ def seed(db) -> User:
 
     txns = generate(user.id, account.id)
     db.add_all(txns)
+    db.add_all(tax_payments(user.id, txns))
     account.current_balance = round(8000 - sum(t.amount for t in txns), 2)
     account.available_balance = account.current_balance
     db.commit()
