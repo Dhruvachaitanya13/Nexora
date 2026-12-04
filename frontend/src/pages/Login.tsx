@@ -97,7 +97,7 @@ const features = [
   {
     icon: TrendingUp,
     title: 'Cash Flow Forecasting',
-    description: 'Predict your financial future with 95% accuracy'
+    description: 'Backtested monthly forecasts with honest ranges, not single guesses'
   },
   {
     icon: Shield,
@@ -510,9 +510,9 @@ function FeaturesSection() {
         className="grid grid-cols-3 gap-4 pt-4"
       >
         {[
-          { value: '50K+', label: 'Users' },
-          { value: '$12M', label: 'Tax Saved' },
-          { value: '4.9', label: 'Rating' },
+          { value: '2026', label: 'IRS tables' },
+          { value: 'IL', label: 'State tax' },
+          { value: 'Q1–Q4', label: 'Deadlines' },
         ].map((stat, index) => (
           <div key={stat.label} className="text-center">
             <motion.div
