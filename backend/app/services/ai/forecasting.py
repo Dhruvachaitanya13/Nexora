@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import statistics
+
 from datetime import datetime, date, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from dataclasses import dataclass, field
@@ -15,6 +16,8 @@ from sqlalchemy import func, and_
 from app.core.config import settings
 from app.services.ai.engine import AIEngine, AIResponse, ResponseFormat
 from app.services.ai.context import FinancialContext
+from app.models.transaction import Transaction
+from app.services.ml.forecaster import MIN_MONTHS, forecast_series, monthly_totals
 
 logger = logging.getLogger(__name__)
 
@@ -136,154 +139,74 @@ class CashFlowForecast:
         }
 
 
-class IncomePredictor:
-    def __init__(self, context: FinancialContext):
-        self.context = context
-        self.monthly_history = self._extract_monthly_income()
-    
-    def _extract_monthly_income(self) -> Dict[str, float]:
-        result = {}
-        for item in self.context.income.monthly_trend:
-            result[item["month"]] = item["amount"]
-        return result
-    
-    def predict(
-        self,
-        target_month: str,
-        scenario: ScenarioType = ScenarioType.REALISTIC,
-    ) -> Tuple[float, Tuple[float, float], float]:
-        if not self.monthly_history:
-            base = self.context.income.average_monthly_income or 5000
-            return base, (base * 0.7, base * 1.3), 0.5
-        
-        values = list(self.monthly_history.values())
-        
-        if len(values) >= 3:
-            mean = statistics.mean(values)
-            std = statistics.stdev(values) if len(values) > 1 else mean * 0.2
-        else:
-            mean = statistics.mean(values) if values else 5000
-            std = mean * 0.25
-        
-        cv = (std / mean) * 100 if mean > 0 else 50
-        
-        if cv < 15:
-            confidence = 0.85
-        elif cv < 30:
-            confidence = 0.70
-        elif cv < 50:
-            confidence = 0.55
-        else:
-            confidence = 0.40
-        
-        if len(values) >= 3:
-            recent_trend = values[-1] - values[-3] if len(values) >= 3 else 0
-            trend_adjustment = recent_trend / 3
-        else:
-            trend_adjustment = 0
-        
-        if scenario == ScenarioType.OPTIMISTIC:
-            prediction = mean + std * 0.5 + trend_adjustment
-            range_low = mean
-            range_high = mean + std * 1.5
-        elif scenario == ScenarioType.PESSIMISTIC:
-            prediction = mean - std * 0.5 + trend_adjustment
-            range_low = mean - std * 1.5
-            range_high = mean
-        else:
-            prediction = mean + trend_adjustment
-            range_low = mean - std
-            range_high = mean + std
-        
-        prediction = max(0, prediction)
-        range_low = max(0, range_low)
-        range_high = max(range_low, range_high)
-        
-        return prediction, (range_low, range_high), confidence
-    
+TAX_PAYMENT_MARKERS = ("USATAXPYMT", "IRS ", "EFTPS", "ILLINOIS DEPT OF REVENUE", "IL DEPT OF REVENUE")
+
+
+def is_tax_payment(name: Optional[str]) -> bool:
+    upper = f"{(name or '').upper()} "
+    return any(m in upper for m in TAX_PAYMENT_MARKERS)
+
+
+def monthly_history(db: Session, user_id) -> Tuple[List[date], List[float], List[float]]:
+    """
+    Complete calendar months of income and spending, oldest first (transfers excluded).
+    Estimated tax payments are left out of spending: the forecast adds them per quarter
+    from the tax model, so keeping them would count them twice.
+    """
+    rows = db.query(
+        Transaction.transaction_date, Transaction.amount, Transaction.is_income, Transaction.name
+    ).filter(
+        Transaction.user_id == user_id,
+        Transaction.is_transfer == False,  # noqa: E712
+    ).all()
+    income = [(d, a) for d, a, is_income, _ in rows if is_income]
+    spend = [(d, a) for d, a, is_income, name in rows if not is_income and not is_tax_payment(name)]
+    months, _ = monthly_totals(income + spend)
+    if not months:
+        return [], [], []
+    anchor = [(months[0], 0.0)]  # same first month for both series
+    _, inc = monthly_totals(income + anchor)
+    _, exp = monthly_totals(spend + anchor)
+    return months, inc, exp
+
+
+class InsufficientHistory(ValueError):
+    """Raised when there are too few complete months of transactions to forecast."""
+
+
+class _SeriesPredictor:
+    """
+    Wraps a backtested monthly forecast (app/services/ml/forecaster.py).
+    Scenarios are the forecast's own interval bounds, not fixed multipliers.
+    """
+    higher_is_better = True
+
+    def __init__(self, history: List[float], horizon: int):
+        self.forecast = forecast_series(history, horizon)
+        if self.forecast is None:
+            raise InsufficientHistory(
+                f"Need at least {MIN_MONTHS} complete months of transactions to forecast; have {len(history)}."
+            )
+
     def predict_multiple(
         self,
         num_months: int,
         scenario: ScenarioType = ScenarioType.REALISTIC,
     ) -> List[Tuple[float, Tuple[float, float], float]]:
-        predictions = []
-        base_month = date.today().replace(day=1)
-        
-        for i in range(num_months):
-            target = base_month + timedelta(days=32 * i)
-            target_month = target.strftime("%Y-%m")
-            prediction = self.predict(target_month, scenario)
-            
-            decay = 0.95 ** i
-            adjusted_confidence = prediction[2] * decay
-            predictions.append((prediction[0], prediction[1], adjusted_confidence))
-        
-        return predictions
+        f = self.forecast
+        good, bad = (f.high, f.low) if self.higher_is_better else (f.low, f.high)
+        pick = {ScenarioType.REALISTIC: f.points, ScenarioType.OPTIMISTIC: good,
+                ScenarioType.PESSIMISTIC: bad}[scenario]
+        confidence = f.accuracy if f.accuracy is not None else 0.0
+        return [(pick[i], (f.low[i], f.high[i]), confidence) for i in range(num_months)]
 
 
-class ExpensePredictor:
-    def __init__(self, context: FinancialContext):
-        self.context = context
-        self.monthly_history = self._extract_monthly_expenses()
-        self.recurring = context.expenses.recurring_expenses
-    
-    def _extract_monthly_expenses(self) -> Dict[str, float]:
-        result = {}
-        for item in self.context.expenses.monthly_trend:
-            result[item["month"]] = item["amount"]
-        return result
-    
-    def predict(
-        self,
-        target_month: str,
-        scenario: ScenarioType = ScenarioType.REALISTIC,
-    ) -> Tuple[float, Tuple[float, float], float]:
-        if not self.monthly_history:
-            base = self.context.expenses.average_monthly_expenses or 3000
-            return base, (base * 0.8, base * 1.2), 0.6
-        
-        values = list(self.monthly_history.values())
-        mean = statistics.mean(values)
-        std = statistics.stdev(values) if len(values) > 1 else mean * 0.15
-        
-        base_recurring = self.recurring
-        base_variable = mean - base_recurring
-        
-        confidence = 0.80
-        
-        if scenario == ScenarioType.OPTIMISTIC:
-            prediction = base_recurring + base_variable * 0.85
-            range_low = base_recurring + base_variable * 0.7
-            range_high = mean
-        elif scenario == ScenarioType.PESSIMISTIC:
-            prediction = base_recurring + base_variable * 1.2
-            range_low = mean
-            range_high = base_recurring + base_variable * 1.5
-        else:
-            prediction = mean
-            range_low = mean - std * 0.5
-            range_high = mean + std * 0.5
-        
-        prediction = max(0, prediction)
-        range_low = max(0, range_low)
-        range_high = max(range_low, range_high)
-        
-        return prediction, (range_low, range_high), confidence
-    
-    def predict_multiple(
-        self,
-        num_months: int,
-        scenario: ScenarioType = ScenarioType.REALISTIC,
-    ) -> List[Tuple[float, Tuple[float, float], float]]:
-        predictions = []
-        base_month = date.today().replace(day=1)
-        
-        for i in range(num_months):
-            target = base_month + timedelta(days=32 * i)
-            target_month = target.strftime("%Y-%m")
-            predictions.append(self.predict(target_month, scenario))
-        
-        return predictions
+class IncomePredictor(_SeriesPredictor):
+    higher_is_better = True
+
+
+class ExpensePredictor(_SeriesPredictor):
+    higher_is_better = False
 
 
 class CashFlowForecaster:
@@ -291,14 +214,19 @@ class CashFlowForecaster:
         self.engine = engine
         self.db = db
     
+    def _monthly_history(self, user_id) -> Tuple[List[float], List[float]]:
+        _, income, expenses = monthly_history(self.db, user_id)
+        return income, expenses
+
     async def generate_forecast(
         self,
         context: FinancialContext,
         num_months: int = 3,
         include_scenarios: bool = True,
     ) -> CashFlowForecast:
-        income_predictor = IncomePredictor(context)
-        expense_predictor = ExpensePredictor(context)
+        income_history, expense_history = self._monthly_history(context.user_id)
+        income_predictor = IncomePredictor(income_history, num_months)
+        expense_predictor = ExpensePredictor(expense_history, num_months)
         
         realistic_forecasts = self._generate_scenario_forecasts(
             context, income_predictor, expense_predictor, num_months, ScenarioType.REALISTIC
@@ -311,7 +239,13 @@ class CashFlowForecaster:
             final_balance=realistic_forecasts[-1].ending_balance if realistic_forecasts else context.accounts.total_balance,
             total_income=sum(f.projected_income for f in realistic_forecasts),
             total_expenses=sum(f.projected_expenses for f in realistic_forecasts),
-            assumptions=["Income continues at historical average", "Expenses remain stable", "No major unexpected events"],
+            assumptions=[
+                f"Income: {income_predictor.forecast.method} chosen by backtest "
+                f"(mean abs. error ${income_predictor.forecast.backtest_mae:,.0f}/month)",
+                f"Expenses: {expense_predictor.forecast.method} chosen by backtest "
+                f"(mean abs. error ${expense_predictor.forecast.backtest_mae:,.0f}/month)",
+                f"Based on {income_predictor.forecast.history_months} complete months of history",
+            ],
             probability=0.50,
         )
         
@@ -329,7 +263,7 @@ class CashFlowForecaster:
                 final_balance=opt_forecasts[-1].ending_balance if opt_forecasts else context.accounts.total_balance,
                 total_income=sum(f.projected_income for f in opt_forecasts),
                 total_expenses=sum(f.projected_expenses for f in opt_forecasts),
-                assumptions=["Income growth continues", "New clients acquired", "Expenses well controlled"],
+                assumptions=["Income at the 90th percentile of past forecast errors", "Expenses at the 10th percentile"],
                 probability=0.25,
             )
             
@@ -343,7 +277,7 @@ class CashFlowForecaster:
                 final_balance=pess_forecasts[-1].ending_balance if pess_forecasts else context.accounts.total_balance,
                 total_income=sum(f.projected_income for f in pess_forecasts),
                 total_expenses=sum(f.projected_expenses for f in pess_forecasts),
-                assumptions=["Income declines", "Client loss or reduced work", "Unexpected expenses"],
+                assumptions=["Income at the 10th percentile of past forecast errors", "Expenses at the 90th percentile"],
                 probability=0.25,
             )
         
@@ -401,7 +335,8 @@ class CashFlowForecaster:
             net_cash_flow = income - total_expenses
             ending_balance = current_balance + net_cash_flow
             
-            combined_confidence = (income_conf * 0.6 + expenses_conf * 0.4) * (0.95 ** i)
+            # Backtest accuracy (1 - WAPE) of the weaker of the two series.
+            combined_confidence = min(income_conf, expenses_conf)
             
             forecast = ForecastPoint(
                 period=period_start.strftime("%Y-%m"),
