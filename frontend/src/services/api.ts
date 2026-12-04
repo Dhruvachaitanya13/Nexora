@@ -436,3 +436,5 @@ export const goalsAPI = {
 // ============================================
 
 export default apiClient;
+
+export { apiClient };

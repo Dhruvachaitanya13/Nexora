@@ -1,263 +1,71 @@
-# Nexora — AI-Powered Financial Management for Chicago's Independent Workforce
+# Nexora
 
-> Modern financial infrastructure for Chicago's next generation.
+Cash-flow and tax planning for freelancers in Illinois: it estimates federal, Illinois and self-employment tax from the published 2024–2026 tables, forecasts the next months of income and spending from the user's own history, and shows both on one dashboard.
 
-Nexora is a full-stack financial management platform built for freelancers, independent contractors, and small business owners in Chicago. It connects to real bank accounts, automates tax tracking, forecasts cash flow using machine learning, and delivers personalized financial advice through a multi-agent AI system.
+![Dashboard with the seeded demo freelancer](docs/dashboard.png)
 
----
+*Everything on this screen comes from the API, for a seeded demo account with 24 months of transactions.*
 
-## Table of Contents
+## What it does
 
-- [Features](#features)
-- [Tech Stack](#tech-stack)
-- [Architecture](#architecture)
-- [Getting Started](#getting-started)
-- [Environment Variables](#environment-variables)
-- [API Overview](#api-overview)
-- [ML Models](#ml-models)
-- [Project Structure](#project-structure)
+**Tax estimate** (`backend/app/services/tax/calculator.py`). This one implementation is used by the tax endpoints, the dashboard and the forecast.
+- Federal brackets and standard deduction per year: Rev. Proc. 2023-34, Rev. Proc. 2024-40 (as amended by the OBBBA) and Rev. Proc. 2025-32.
+- Self-employment tax, with the Social Security wage base for each year and the 0.9% additional Medicare tax. Only the deductible half is subtracted.
+- QBI deduction, limited to 20% of taxable income. The result is flagged when the wage/property limits could apply.
+- Illinois: 4.95% on AGI minus the personal exemption for that year. Other states are reported as "not calculated" rather than guessed.
+- Quarterly due dates move past weekends and federal holidays (for example, June 15 → June 17, 2024).
 
----
+**Cash-flow forecast** (`backend/app/services/ml/forecaster.py`):
+- Income and spending are summed per *complete* calendar month. Months with no transactions count as zero, and estimated-tax payments are excluded because the tax model adds them in the months they are due.
+- Several methods compete in a rolling-origin backtest: last month, the 3- and 6-month mean, the 6-month median, and the same month last year (with two or more years of history). The method with the lowest error is used.
+- The 80% bands come from that method's own backtest errors, widened with the square root of the horizon. The optimistic and pessimistic scenarios are those bands, not fixed multipliers.
+- With fewer than 4 complete months of history, the API returns 422 and says why. It does not invent a baseline.
 
-## Features
+**Also in the API** (140 endpoints, `/docs`): JWT auth with argon2, accounts, transactions, invoices, goals, Plaid sandbox sync, and an OpenAI-backed advisor. The advisor returns 503 when no key is configured.
 
-- **Bank Integration** — Connect real bank accounts via Plaid to sync live transactions
-- **Smart Categorization** — AI-powered transaction categorization mapped to IRS Schedule C line items
-- **Tax Automation** — Real-time quarterly estimated tax calculations with deduction tracking
-- **Cash Flow Forecasting** — ML-based predictions with scenario analysis and confidence intervals
-- **AI Financial Advisor** — GPT-4o multi-agent system with specialized CFO, Tax, and Cash Flow agents
-- **Invoice Management** — Create, send, and track invoices with recurring billing support
-- **Anomaly Detection** — Identify unusual spending patterns and flag suspicious transactions
-- **Goal Tracking** — Set and monitor financial goals with progress visualization
-- **Chicago Hub** — Local business resources, city tax incentives, and Chicago-specific insights
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Backend | Python, FastAPI, SQLAlchemy, Alembic, Celery |
-| Frontend | TypeScript, React 19, Vite, TailwindCSS, Recharts |
-| Database | PostgreSQL 15, Redis 7 |
-| AI | OpenAI GPT-4o, multi-agent orchestration |
-| Banking | Plaid SDK |
-| ML | scikit-learn, pandas, NumPy, MLflow |
-| Infrastructure | Docker, Kubernetes, Terraform |
-| Auth | JWT, bcrypt, TOTP-based 2FA |
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                        Frontend                         │
-│           React 19 + TypeScript + TailwindCSS           │
-└───────────────────────┬─────────────────────────────────┘
-                        │ REST API
-┌───────────────────────▼─────────────────────────────────┐
-│                    FastAPI Backend                       │
-│  ┌─────────────┐  ┌──────────────┐  ┌───────────────┐  │
-│  │  Auth/Users │  │  Financial   │  │  AI/ML Layer  │  │
-│  │  2FA + JWT  │  │  Plaid Sync  │  │  Multi-Agent  │  │
-│  └─────────────┘  └──────────────┘  └───────────────┘  │
-└────────┬──────────────────┬────────────────┬────────────┘
-         │                  │                │
-┌────────▼──────┐  ┌────────▼──────┐  ┌─────▼──────────┐
-│  PostgreSQL   │  │     Redis     │  │   OpenAI API   │
-│  (Primary DB) │  │  (Cache/Queue)│  │   Plaid API    │
-└───────────────┘  └───────────────┘  └────────────────┘
-```
-
-### Multi-Agent AI System
-
-Queries are routed to specialized agents based on context:
-
-| Agent | Responsibility |
-|---|---|
-| Coordinator | Routes queries to the right agent |
-| CFO Agent | Financial strategy and planning |
-| Tax Advisor | Deduction optimization, Schedule C mapping |
-| Cash Flow Manager | Forecasting and scenario analysis |
-| Expense Categorizer | Smart transaction categorization |
-| Invoice Agent | Invoice management and follow-ups |
-| Anomaly Detector | Fraud and unusual activity detection |
-| Compliance Agent | Regulatory compliance checks |
-
----
-
-## Getting Started
-
-### Prerequisites
-
-- Python 3.11+
-- Node.js 18+
-- Docker + Docker Compose
-
-### 1. Clone the repository
+## Run it
 
 ```bash
-git clone https://github.com/Dhruvachaitanya13/Nexora.git
-cd Nexora
+cp .env.example .env              # set SECRET_KEY and ENCRYPTION_KEY
+docker compose up --build         # PostgreSQL 16 + API, seeded with the demo user
+open http://localhost:8000/docs   # demo@nexora.dev / Demo-pass-2026!
+
+cd frontend && npm ci && npm run dev   # http://localhost:5173
 ```
 
-### 2. Set up environment variables
+Without Docker you need PostgreSQL 14+ (the models use JSONB, ARRAY, UUID and INET):
 
 ```bash
-cp .env.example .env
-# Fill in your Plaid and OpenAI credentials
+cd backend
+python3.12 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+POSTGRES_HOST=localhost POSTGRES_USER=... POSTGRES_PASSWORD=... POSTGRES_DB=... .venv/bin/python -m app.demo
+.venv/bin/uvicorn app.main:app --reload
 ```
 
-### 3. Start the database and cache
+## Tests and CI
 
-```bash
-docker compose up -d postgres redis
-```
+`cd backend && pytest` runs 41 tests:
+- **Unit:** tax figures checked by hand against the published tables, the forecaster (level shifts, seasonality, interval widths, gaps), and the subscription gate.
+- **Integration**, against a real PostgreSQL: auth, per-user data isolation, the tax estimate end to end, a forecast on seeded data, a 422 on short history, 403 for the free tier, and 503 when AI is not configured. These are skipped when no database is reachable.
 
-### 4. Install backend dependencies
+CI runs ruff on the new modules, the tests against a PostgreSQL service, the frontend production build, and a Docker build that checks `/health`.
 
-```bash
-cd backend && pip install -r requirements/dev.txt
-```
+## Known limitations
 
-### 5. Run database migrations
+- The frontend type check (`tsc -b`) reports about 190 errors in pages not yet updated. `vite build` succeeds, and CI builds with it.
+- Several pages still show sample data and are not connected to the API: Transactions, Accounts, Tax, Budgets, Goals, Invoices and Reports. The Dashboard, Advisor and Chicago Hub are connected.
+- Tax: self-employment income only, with no credits, AMT or other income. Head-of-household status is not supported yet.
+- The forecast is a monthly statistical baseline. It knows nothing about invoices you have sent but that are not yet paid.
 
-```bash
-PYTHONPATH=. alembic upgrade head
-```
-
-### 6. Start the backend
-
-```bash
-uvicorn app.main:app --reload --port 8000
-```
-
-### 7. Start the frontend
-
-```bash
-cd frontend && npm install && npm run dev
-```
-
-The app will be available at `http://localhost:5173` and the API at `http://localhost:8000`.
-
-### Quick Start (Docker)
-
-```bash
-make up
-```
-
----
-
-## Environment Variables
-
-| Variable | Description |
-|---|---|
-| `POSTGRES_HOST` | PostgreSQL host (default: `localhost`) |
-| `POSTGRES_PORT` | PostgreSQL port (default: `5432`) |
-| `POSTGRES_USER` | Database user |
-| `POSTGRES_PASSWORD` | Database password |
-| `POSTGRES_DB` | Database name |
-| `REDIS_HOST` | Redis host |
-| `REDIS_PORT` | Redis port |
-| `PLAID_CLIENT_ID` | Plaid API client ID |
-| `PLAID_SECRET` | Plaid API secret |
-| `PLAID_ENV` | Plaid environment (`sandbox`, `development`, `production`) |
-| `OPENAI_API_KEY` | OpenAI API key |
-| `SECRET_KEY` | JWT signing secret |
-
----
-
-## API Overview
-
-All endpoints are prefixed with `/api/v1/`.
-
-| Group | Endpoints |
-|---|---|
-| Auth | `/auth/register`, `/auth/login`, `/auth/2fa` |
-| Users | `/users/me`, `/users/preferences` |
-| Accounts | `/accounts/`, `/accounts/sync` |
-| Transactions | `/transactions/`, `/transactions/categorize` |
-| Plaid | `/plaid/link-token`, `/plaid/exchange-token` |
-| Tax | `/tax/estimates`, `/tax/deductions`, `/tax/quarterly` |
-| Invoices | `/invoices/`, `/invoices/{id}/send` |
-| Cash Flow | `/cashflow/forecast`, `/cashflow/scenarios` |
-| AI | `/ai/chat`, `/agents/query` |
-| Insights | `/insights/`, `/insights/recommendations` |
-| Dashboard | `/dashboard/summary` |
-
-Full interactive docs available at `http://localhost:8000/docs`.
-
----
-
-## ML Models
-
-### Transaction Categorizer
-Classifies raw bank transaction descriptions into categories and maps them to IRS Schedule C deduction lines using merchant patterns, amounts, and temporal features.
-
-### Cash Flow Forecaster
-Time-series model that predicts future cash flow with confidence intervals, accounting for the irregular income patterns typical of freelance work.
-
-### Anomaly Detector
-Statistical model that identifies unusual transactions — outliers in amount, frequency, or merchant category — and generates alerts.
-
-Training pipelines are tracked with **MLflow** at `http://localhost:5001`.
-
----
-
-## Project Structure
+## Layout
 
 ```
-Nexora/
-├── backend/
-│   ├── app/
-│   │   ├── api/v1/endpoints/   # API route handlers
-│   │   ├── models/             # SQLAlchemy models
-│   │   ├── services/
-│   │   │   ├── ai/             # Multi-agent system, GPT integration
-│   │   │   ├── plaid/          # Bank account sync
-│   │   │   ├── tax/            # Tax calculation engine
-│   │   │   └── ml/             # ML inference pipelines
-│   │   └── core/               # Config, security, database
-│   ├── migrations/             # Alembic migration scripts
-│   └── requirements/
-├── frontend/
-│   ├── src/
-│   │   ├── pages/              # Dashboard, Transactions, Tax, Advisor, etc.
-│   │   ├── components/         # Reusable UI components
-│   │   ├── store/              # Zustand state management
-│   │   └── api/                # Axios API client
-│   └── public/
-├── ml/
-│   ├── training/               # Model training scripts
-│   ├── pipelines/              # Data and inference pipelines
-│   ├── features/               # Feature engineering
-│   └── notebooks/              # Exploratory analysis
-├── infrastructure/             # Kubernetes + Terraform configs
-├── docker-compose.yml
-├── Makefile
-└── .env.example
+backend/app/
+  api/v1/endpoints/    FastAPI routers
+  services/tax/        tax calculator
+  services/ml/         monthly forecaster
+  services/ai/         financial context, forecast assembly, OpenAI advisor
+  demo.py              deterministic demo data (python -m app.demo)
+backend/tests/         unit + PostgreSQL integration tests
+frontend/src/          React 19 + Vite + Tailwind
 ```
-
----
-
-## Makefile Commands
-
-```bash
-make up         # Start all Docker services
-make down       # Stop all Docker services
-make dev        # Start dev server (Docker DB + local uvicorn)
-make migrate    # Run database migrations
-make logs       # Tail Docker logs
-make install    # Install backend dependencies
-```
-
----
-
-## License
-
-MIT License — see [LICENSE](LICENSE) for details.
-
----
-
-*Built for Chicago's independent workforce — because financial clarity shouldn't be a luxury.*
