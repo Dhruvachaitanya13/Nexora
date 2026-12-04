@@ -141,8 +141,14 @@ async def get_user_by_api_key(
 
 
 def get_ai_engine(db: Session = Depends(get_db)):
-    """Get AI engine instance."""
+    """Get AI engine instance; 503 if no OpenAI key is configured."""
+    import os
     from app.services.ai.engine import AIEngine
+    if not (os.environ.get("OPENAI_API_KEY") or getattr(settings, "OPENAI_API_KEY", None)):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI features are not configured on this server (OPENAI_API_KEY is not set).",
+        )
     return AIEngine(db=db)
 
 
@@ -165,29 +171,27 @@ async def get_financial_context(
     return await builder.build(current_user)
 
 
+# Must match app.models.user.SubscriptionTier, lowest first.
+TIER_ORDER = ["free", "starter", "professional", "business", "enterprise"]
+FEATURE_MIN_TIER = {
+    "ai_chat": "free",
+    "ai_insights": "professional",
+    "forecasting": "professional",
+    "tax_optimization": "professional",
+    "automations": "business",
+    "api_access": "business",
+    "priority_support": "enterprise",
+}
+
+
 def check_feature_access(feature: str):
     """Check if user has access to a feature based on subscription tier."""
     async def _check(current_user=Depends(get_current_user)):
-        # Feature access mapping by tier
-        feature_tiers = {
-            "ai_chat": ["free", "pro", "premium", "enterprise"],
-            "ai_insights": ["pro", "premium", "enterprise"],
-            "forecasting": ["pro", "premium", "enterprise"],
-            "tax_optimization": ["pro", "premium", "enterprise"],
-            "automations": ["premium", "enterprise"],
-            "api_access": ["premium", "enterprise"],
-            "priority_support": ["enterprise"],
-        }
-        
-        allowed_tiers = feature_tiers.get(feature, ["free", "pro", "premium", "enterprise"])
         user_tier = getattr(current_user, 'subscription_tier', None)
+        user_tier = getattr(user_tier, 'value', user_tier) or "free"
+        required = FEATURE_MIN_TIER.get(feature, "free")
         
-        if user_tier is None:
-            user_tier = "free"
-        elif hasattr(user_tier, 'value'):
-            user_tier = user_tier.value
-        
-        if user_tier not in allowed_tiers:
+        if TIER_ORDER.index(user_tier) < TIER_ORDER.index(required):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Feature '{feature}' requires a higher subscription tier",

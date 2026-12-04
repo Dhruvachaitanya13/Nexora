@@ -26,6 +26,15 @@ class BusinessType(str, enum.Enum):
     OTHER = "other"
 
 
+def _valid_ip(value):
+    """The column is INET; hostnames (proxies, test clients) would fail the insert."""
+    import ipaddress
+    try:
+        return str(ipaddress.ip_address(value)) if value else None
+    except ValueError:
+        return None
+
+
 class SubscriptionTier(str, enum.Enum):
     FREE = "free"
     STARTER = "starter"
@@ -353,7 +362,7 @@ class User(Base, SoftDeleteMixin, AuditMixin):
         self.login_count += 1
         self.failed_login_attempts = 0
         if ip_address:
-            self.last_login_ip = ip_address
+            self.last_login_ip = _valid_ip(ip_address)
     
     def record_failed_login(self) -> None:
         self.failed_login_attempts += 1
