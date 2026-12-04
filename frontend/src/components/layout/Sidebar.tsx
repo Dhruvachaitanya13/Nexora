@@ -15,7 +15,7 @@ import {
   HeadphonesIcon, Lock, ArrowLeft, CheckCircle2, Mail,
   AlertCircle,
 } from 'lucide-react';
-import { useAuthStore } from '../../store/auth';
+import { useAuthStore, selectSubscriptionTier } from '../../store/auth';
 import { cn, getInitials } from '../../lib/utils';
 import Button from '../ui/Button';
 
@@ -74,9 +74,9 @@ const navigationSections: NavSection[] = [
   {
     title: 'Finance',
     items: [
-      { id: 'transactions', label: 'Transactions', icon: Receipt,   href: '/transactions', badge: 5 },
+      { id: 'transactions', label: 'Transactions', icon: Receipt,   href: '/transactions' },
       { id: 'accounts',     label: 'Accounts',     icon: Building2, href: '/accounts' },
-      { id: 'invoices',     label: 'Invoices',     icon: FileText,  href: '/invoices', badge: 2, badgeColor: 'amber' },
+      { id: 'invoices',     label: 'Invoices',     icon: FileText,  href: '/invoices' },
       { id: 'tax',          label: 'Tax Center',   icon: Calculator,href: '/tax' },
     ],
   },
@@ -784,8 +784,9 @@ function UpgradeModal({
 function UpgradeBanner({ isCollapsed }: { isCollapsed: boolean }) {
   const [upgradeOpen,  setUpgradeOpen]  = useState(false);
   const [paymentData,  setPaymentData]  = useState<{ plan: Plan; billing: BillingCycle } | null>(null);
+  const tier = useAuthStore(selectSubscriptionTier);
 
-  if (isCollapsed) return null;
+  if (isCollapsed || tier !== 'free') return null;
 
   const handleStartTrial = (plan: Plan, billing: BillingCycle) => {
     setUpgradeOpen(false);

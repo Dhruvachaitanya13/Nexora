@@ -15,7 +15,7 @@ from app.models.user import User
 from app.models.cashflow import CashFlowForecast, CashFlowActual, RecurringTransaction, CashFlowAlert
 from app.services.ai.engine import AIEngine
 from app.services.ai.context import FinancialContext
-from app.services.ai.forecasting import CashFlowForecaster
+from app.services.ai.forecasting import CashFlowForecaster, InsufficientHistory, monthly_history
 
 router = APIRouter()
 
@@ -95,19 +95,36 @@ async def generate_forecast(
     request: ForecastRequest,
     current_user: User = Depends(check_feature_access("forecasting")),
     db: Session = Depends(get_db),
-    engine: AIEngine = Depends(get_ai_engine),
     context: FinancialContext = Depends(get_financial_context),
 ) -> Any:
-    """Generate AI-powered cash flow forecast."""
+    """Backtested cash-flow forecast with scenarios from the forecast's own error bands."""
     
-    forecaster = CashFlowForecaster(engine, db)
-    forecast = await forecaster.generate_forecast(
-        context,
-        num_months=request.months,
-        include_scenarios=request.include_scenarios,
-    )
+    forecaster = CashFlowForecaster(None, db)  # statistical; no LLM call
+    try:
+        forecast = await forecaster.generate_forecast(
+            context,
+            num_months=request.months,
+            include_scenarios=request.include_scenarios,
+        )
+    except InsufficientHistory as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
     
     return forecast.to_dict()
+
+
+@router.get("/monthly", response_model=dict)
+async def get_monthly_cash_flow(
+    months: int = Query(12, ge=1, le=36),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Income and spending per complete calendar month, the same series the forecast is fitted on."""
+    keys, income, expenses = monthly_history(db, current_user.id)
+    rows = [
+        {"month": m.strftime("%Y-%m"), "income": i, "expenses": e, "net": round(i - e, 2)}
+        for m, i, e in zip(keys, income, expenses)
+    ]
+    return {"months": rows[-months:], "excludes": ["transfers", "estimated tax payments"]}
 
 
 @router.get("/forecasts", response_model=dict)

@@ -21,6 +21,7 @@ from app.models.invoice import Invoice, InvoiceStatus
 from app.models.income_source import IncomeSource, Client
 from app.models.goal import Goal
 from app.models.tax import TaxEstimate, TaxPayment, QuarterlyTax
+from app.services.tax.calculator import SUPPORTED_STATUSES, TaxCalculator
 
 logger = logging.getLogger(__name__)
 
@@ -607,65 +608,26 @@ class FinancialContextBuilder:
         
         gross_income = context.income.ytd_income
         deductions = context.expenses.tax_deductible
-        
-        se_income = gross_income * 0.9235
-        se_tax = min(se_income, 168600) * 0.153
-        if se_income > 200000:
-            se_tax += (se_income - 200000) * 0.009
-        
-        summary.self_employment_tax = se_tax
-        se_deduction = se_tax * 0.5
-        
-        standard_deductions = {
-            "single": 14600, "married_filing_jointly": 29200,
-            "married_filing_separately": 14600, "head_of_household": 21900,
-        }
-        std_deduction = standard_deductions.get(context.filing_status, 14600)
-        
-        taxable_income = max(0, gross_income - deductions - se_deduction - std_deduction)
-        
-        brackets = [(11600, 0.10), (47150, 0.12), (100525, 0.22), (191950, 0.24), (243725, 0.32), (609350, 0.35), (float('inf'), 0.37)]
-        federal_tax = 0
-        prev_limit = 0
-        marginal_rate = 0.10
-        
-        remaining = taxable_income
-        for limit, rate in brackets:
-            if remaining <= 0:
-                break
-            bracket_income = min(remaining, limit - prev_limit)
-            federal_tax += bracket_income * rate
-            remaining -= bracket_income
-            marginal_rate = rate
-            prev_limit = limit
-        
-        summary.federal_tax = federal_tax
-        summary.marginal_tax_rate = marginal_rate * 100
-        
-        state_rates = {"IL": 0.0495, "CA": 0.0930, "NY": 0.0685, "TX": 0.0, "FL": 0.0}
-        state_rate = state_rates.get(context.state, 0.05)
-        summary.state_tax = gross_income * state_rate
-        
-        summary.estimated_annual_tax = federal_tax + summary.state_tax + se_tax
-        
+
+        # One shared implementation (app/services/tax/calculator.py) so every screen agrees.
+        status = context.filing_status if context.filing_status in SUPPORTED_STATUSES else "single"
+        calc = TaxCalculator(status, state=context.state or "IL", tax_year=year_start.year)
+        result = calc.calculate_full_tax_liability(Decimal(str(gross_income)), Decimal(str(deductions)))
+
+        summary.self_employment_tax = result["self_employment"]["tax"]
+        summary.federal_tax = result["federal"]["tax"]
+        summary.marginal_tax_rate = result["federal"]["marginal_rate"] * 100
+        summary.state_tax = result["state"]["tax"] or 0.0
+        summary.estimated_annual_tax = result["total"]["tax_liability"]
         if gross_income > 0:
-            summary.effective_tax_rate = (summary.estimated_annual_tax / gross_income) * 100
-        
-        summary.quarterly_payment_due = summary.estimated_annual_tax / 4
-        
-        today = date.today()
-        year = today.year
-        deadlines = [
-            (date(year, 4, 15), "Q1"), (date(year, 6, 17), "Q2"),
-            (date(year, 9, 16), "Q3"), (date(year + 1, 1, 15), "Q4"),
-        ]
-        
-        for deadline, quarter in deadlines:
-            if deadline > today:
-                summary.next_deadline = deadline
-                summary.days_until_deadline = (deadline - today).days
-                break
-        
+            summary.effective_tax_rate = result["total"]["effective_rate"] * 100
+        summary.quarterly_payment_due = result["total"]["quarterly_payment"]
+
+        upcoming = calc.next_deadline()
+        if upcoming:
+            summary.next_deadline = upcoming.federal_due
+            summary.days_until_deadline = (upcoming.federal_due - date.today()).days
+
         summary.tax_reserve_target = summary.estimated_annual_tax * 0.3
         
         uncategorized_business = self.db.query(Transaction).filter(
@@ -793,6 +755,9 @@ class FinancialContextBuilder:
         uncategorized = self.db.query(Transaction).filter(
             Transaction.user_id == user.id,
             Transaction.user_category == None,
+            # Same rule as Transaction.is_categorized: a Schedule C category counts.
+            Transaction.schedule_c_category == None,
+            Transaction.is_business_expense == False,
             Transaction.is_income == False,
             Transaction.is_transfer == False,
         ).all()

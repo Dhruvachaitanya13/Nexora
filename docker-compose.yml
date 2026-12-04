@@ -1,31 +1,39 @@
-version: '3.8'
-
+# Local stack: PostgreSQL + the API, seeded with the demo freelancer.
+#   cp .env.example .env   # then set SECRET_KEY and ENCRYPTION_KEY
+#   docker compose up --build
+#   open http://localhost:8000/docs   (demo@nexora.dev / Demo-pass-2026!)
 services:
   postgres:
-    image: postgres:15
-    container_name: fintech-postgres
+    image: postgres:16
     environment:
-      POSTGRES_USER: fintech
-      POSTGRES_PASSWORD: fintech123
-      POSTGRES_DB: fintech_chicago
+      POSTGRES_USER: nexora
+      POSTGRES_PASSWORD: nexora
+      POSTGRES_DB: nexora
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexora"]
+      interval: 3s
+      retries: 20
 
-  redis:
-    image: redis:7
-    container_name: fintech-redis
+  api:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: nexora
+      POSTGRES_PASSWORD: nexora
+      POSTGRES_DB: nexora
+    command: sh -c "python -m app.demo && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     ports:
-      - "6379:6379"
-
-  mlflow:
-    image: python:3.11-slim
-    container_name: fintech-mlflow
-    ports:
-      - "5001:5000"
-    command: >
-      bash -c "pip install mlflow && mlflow server --host 0.0.0.0 --port 5000"
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   postgres_data:

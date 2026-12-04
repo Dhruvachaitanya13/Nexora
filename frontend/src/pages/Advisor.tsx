@@ -207,10 +207,6 @@ interface AgentConfig {
 // CONSTANTS & CONFIGURATION
 // ============================================
 
-const OPENAI_API_KEY = import.meta.env.VITE_OPENAI_API_KEY || '';
-const AI_MODEL = 'gpt-4o';
-const MAX_TOKENS = 4096;
-const TEMPERATURE = 0.7;
 
 const agentConfigs: Record<AgentType, AgentConfig> = {
   financial_advisor: {
@@ -712,121 +708,6 @@ function formatMessageContent(content: string): string {
     .replace(/`(.*?)`/g, '<code>$1</code>')
     .replace(/\n/g, '<br/>');
 }
-
-// ============================================
-// OPENAI API SERVICE
-// ============================================
-
-class OpenAIService {
-  private apiKey: string;
-  private baseUrl: string = 'https://api.openai.com/v1';
-
-  constructor(apiKey: string) {
-    this.apiKey = apiKey;
-  }
-
-  async *streamCompletion(
-    messages: { role: string; content: string }[],
-    systemPrompt: string,
-    onToken?: (token: string) => void
-  ): AsyncGenerator<string, void, unknown> {
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${this.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: AI_MODEL,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          ...messages
-        ],
-        max_tokens: MAX_TOKENS,
-        temperature: TEMPERATURE,
-        stream: true,
-      }),
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error?.message || 'Failed to get AI response');
-    }
-
-    const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
-
-    if (!reader) {
-      throw new Error('No response body');
-    }
-
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const data = line.slice(6);
-          
-          if (data === '[DONE]') {
-            return;
-          }
-
-          try {
-            const parsed = JSON.parse(data);
-            const token = parsed.choices?.[0]?.delta?.content;
-            
-            if (token) {
-              onToken?.(token);
-              yield token;
-            }
-          } catch {
-            // Ignore parsing errors for incomplete chunks
-          }
-        }
-      }
-    }
-  }
-
-  async getCompletion(
-    messages: { role: string; content: string }[],
-    systemPrompt: string
-  ): Promise<string> {
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${this.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: AI_MODEL,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          ...messages
-        ],
-        max_tokens: MAX_TOKENS,
-        temperature: TEMPERATURE,
-      }),
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error?.message || 'Failed to get AI response');
-    }
-
-    const data = await response.json();
-    return data.choices[0]?.message?.content || '';
-  }
-}
-
-const openaiService = new OpenAIService(OPENAI_API_KEY);
 
 // ============================================
 // TYPING INDICATOR COMPONENT

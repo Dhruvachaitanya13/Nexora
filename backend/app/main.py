@@ -18,6 +18,13 @@ async def lifespan(app: FastAPI):
     """Application lifespan handler."""
     import os
     print("🚀 Starting Nexora Backend...")
+    missing = [k for k in ("SECRET_KEY", "ENCRYPTION_KEY") if not os.environ.get(k)]
+    if missing:
+        # Random per-process defaults invalidate every token (and anything encrypted)
+        # on restart and disagree between workers.
+        if os.environ.get("ENVIRONMENT", "development") == "production":
+            raise RuntimeError(f"Set {', '.join(missing)} in the environment for production.")
+        print(f"⚠️  {', '.join(missing)} not set: using random keys; sessions end on restart.")
     key = os.environ.get("OPENAI_API_KEY", "")
     if key:
         print(f"✅ OpenAI API key loaded (ends with ...{key[-6:]})")
